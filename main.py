@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot: capital-preservation trend trader vs BTC.
+"""BTC Ledger bot: strict-entry, big-size trend trader vs BTC.
 
-Score = final BTC * (1 - worst drawdown), so drawdown hurts twice.
-Design: few high-conviction long entries (only longs exist vs BTC),
-volatility-scaled thresholds, one position at a time, small size,
-trailing-stop exits, cooldowns, an equity-drawdown halt, and a
-guaranteed late trade so the entry always ranks as a trader.
+Score = final BTC * (1 - worst drawdown), and only the top 3 entries
+are paid, so the objective is the upper tail, not the median: a
+near-flat bot places only in a down/chop final. Design: a strict
+volatility-scaled entry bar (rare in chop/down, so capital and the
+near-flat finish survive there), but large size plus one pyramid add
+once a position is in profit, so a trending final is captured hard.
+Wide trailing-stop exits, an equity-drawdown halt, a looser re-entry
+bar after a winning round trip, and a guaranteed late trade so the
+entry always ranks as a trader.
 Deterministic, stdlib only, no network / clock / files / env.
 """
 import sys
@@ -16,23 +20,29 @@ ASSETS = ("ETH", "SOL", "RAY")
 STEP_MS = 900000
 FEE = 0.003
 
-# Final parameters chosen on practice + synthetic regimes (see
-# STRATEGY.md): a strict vol-scaled bar beat looser entries on median
-# and lower-quartile score in both seed sets; size 30/40 and looser
-# momentum bars lost to fee drag and drawdown.
+# Parameters chosen for the upper tail (top-3 payout) on practice +
+# synthetic regimes, two seed sets (see STRATEGY.md). Looser bars
+# (1.2-1.6) with size 35-60 raised the tail further but collapsed
+# down/chop finishes (median chop ~0.97, P(score>0.998) ~0); keeping
+# the strict 2.4 bar and raising size + adding a pyramid kept the
+# down/chop near-flat finish while lifting q90 from ~1.009 to ~1.048.
 PARAMS = dict(
-    warmup=48,          # steps of history before normal entries
-    size=20,            # % of total holdings per entry (minimum size)
+    warmup=24,          # steps of history before normal entries
+    size=55,            # % of total holdings per entry
     mom16_vol=2.4,      # mom16 must exceed this * vol*sqrt(16)
+    loose_bar=1.6,      # mom16 bar after a winning round trip
     mom48_min=0.0,      # mom48 floor (fraction)
-    mom48_vol=0.6,      # mom48 must also exceed this * vol*sqrt(48)
+    mom48_vol=1.0,      # mom48 must also exceed this * vol*sqrt(48)
+                        # (skipped while mom48 history is unavailable)
     bar_sol=1.15,       # per-asset entry-bar multipliers (vol already
     bar_ray=1.5,        # scales the bar; these tilt away from RAY/SOL)
-    trend_exit=1,       # 1 = exit on EMA trend break, 0 = trailing only
+    trend_exit=0,       # 1 = exit on EMA trend break, 0 = trailing only
     ext_max_vol=6.0,    # close may exceed EMA8 by at most this * vol
-    trail_vol=5.0,      # trailing stop = max(trail_floor, trail_vol*vol)
-    trail_floor=0.016,
-    cooldown=24,        # steps after an exit before re-entry
+    trail_vol=6.0,      # trailing stop = max(trail_floor, trail_vol*vol)
+    trail_floor=0.025,
+    pyramid_size=25,    # % add once, when position is in profit
+    pyramid_profit=0.02,
+    cooldown=8,         # steps after an exit before re-entry
     max_round_trips=4,
     dd_halt=0.025,      # stop new entries beyond this equity drawdown
     last_entry_step=252,
@@ -104,6 +114,7 @@ class Bot:
         self.entry_step = None
         self.peak_close = None
         self.guarantee_pos = False
+        self.pyramided = False  # pyramid add already used this position
 
     # ---------- accounting ----------
     def equity_now(self):
@@ -127,10 +138,16 @@ class Bot:
             self.cash -= spend
             self.qty[asset] += spend * (1.0 - FEE) / open_px
             self.filled += 1
-            self.pos_asset = asset
-            self.entry_price = open_px
-            self.entry_step = self.step
-            self.peak_close = open_px
+            if self.pos_asset == asset:
+                # pyramid fill: keep original entry/peak bookkeeping
+                if self.peak_close is None or open_px > self.peak_close:
+                    self.peak_close = open_px
+            else:
+                self.pos_asset = asset
+                self.entry_price = open_px
+                self.entry_step = self.step
+                self.peak_close = open_px
+                self.pyramided = False
         else:  # sell: amount is qty to sell
             q = min(amount, self.qty[asset])
             if q <= 0:
@@ -187,15 +204,20 @@ class Bot:
             return False, 0.0
         if a.ema_fast is None or a.ema_fast <= a.ema_slow:
             return False, 0.0
-        # vol-scaled momentum bar: RAY (high vol) must clear more
+        # vol-scaled momentum bar: RAY (high vol) must clear more.
+        # After a winning round trip the bar loosens: the regime has
+        # proven it trends, so re-entries capture the continuation.
         tilt = {"ETH": 1.0, "SOL": self.p["bar_sol"],
                 "RAY": self.p["bar_ray"]}[asset]
-        if mom16 < self.p["mom16_vol"] * tilt * vol * 4.0:
+        bar = self.p["mom16_vol"]
+        if self.round_trips >= 1 and self.equity > 1.002:
+            bar = self.p["loose_bar"]
+        if mom16 < bar * tilt * vol * 4.0:
             return False, 0.0
         if mom48 is not None and mom48 < self.p["mom48_min"]:
             return False, 0.0
-        if self.p["mom48_vol"] > 0:
-            if mom48 is None or mom48 < self.p["mom48_vol"] * vol * 6.93:
+        if self.p["mom48_vol"] > 0 and mom48 is not None:
+            if mom48 < self.p["mom48_vol"] * vol * 6.93:
                 return False, 0.0
         # do not chase a blowoff far above the fast EMA
         ext = a.last_close / a.ema_fast - 1.0
@@ -265,6 +287,22 @@ class Bot:
         if self.pos_asset == asset and asset not in self.pending:
             if self._exit_signal(asset):
                 return self._place_sell(asset, t)
+            # pyramid once: add size only to a proven winner whose
+            # trend is still intact, never to the guaranteed trade
+            a = self.assets[asset]
+            mom16 = a.mom(16)
+            if (not self.pyramided and not self.guarantee_pos
+                    and self.entry_price
+                    and close_px > self.entry_price
+                    * (1.0 + self.p["pyramid_profit"])
+                    and self.step < 240
+                    and mom16 is not None and mom16 > 0
+                    and a.ema_fast is not None and a.ema_slow is not None
+                    and a.ema_fast > a.ema_slow):
+                act = self._place_buy(asset, t, self.p["pyramid_size"])
+                if act.get("action") == "buy":
+                    self.pyramided = True
+                return act
             return {"action": "hold"}
         if self.pos_asset is not None or self.pending:
             return {"action": "hold"}
